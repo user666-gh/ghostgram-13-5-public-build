@@ -35,9 +35,13 @@ jobs:
           xcodebuild -version
           test "$(xcodebuild -version | head -n 1)" = 'Xcode 27.1'
           test "$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')" = '13.5'
-          cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
           python3 - <<'PY'
+          import json
           from pathlib import Path
+
+          config = json.loads(Path('build-system/appstore-configuration.json').read_text())
+          config['bundle_id'] = 'org.ghostgram.app'
+          Path('build-system/ghostgram-configuration.json').write_text(json.dumps(config, indent=2) + '\n')
 
           def remove_lines(filename, fragments):
               path = Path(filename)
@@ -93,7 +97,7 @@ jobs:
         working-directory: app
         run: |
           python3 -u build-system/Make/Make.py build \
-            --configurationPath=build-system/appstore-configuration.json \
+            --configurationPath=build-system/ghostgram-configuration.json \
             --xcodeManagedCodesigning \
             --configuration=release_arm64 \
             --continueOnError \
@@ -115,6 +119,18 @@ jobs:
                   raise SystemExit(f'Expected one application in Payload, found {len(apps)}')
               app = f'Payload/{apps.pop()}'
               info = plistlib.loads(archive.read(f'{app}/Info.plist'))
+              if info.get('CFBundleIdentifier') != 'org.ghostgram.app':
+                  raise SystemExit('Unexpected Ghostgram bundle ID')
+              services = []
+              for name in names:
+                  if not name.startswith(f'{app}/PlugIns/') or not name.endswith('.appex/Info.plist'):
+                      continue
+                  extension = plistlib.loads(archive.read(name))
+                  point = extension.get('NSExtension', {}).get('NSExtensionPointIdentifier')
+                  if point == 'com.apple.usernotifications.service':
+                      services.append(extension.get('CFBundleIdentifier'))
+              if services != ['org.ghostgram.app.NotificationService']:
+                  raise SystemExit(f'Unexpected notification service bundle IDs: {services}')
               executable = info.get('CFBundleExecutable')
               if not executable or f'{app}/{executable}' not in names:
                   raise SystemExit('Missing application executable')
