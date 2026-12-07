@@ -1,0 +1,136 @@
+name: Build updated Ghostgram 13.5
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - name: Verify Xcode and available disk space
+        run: |
+          xcodebuild -version
+          test "$(xcodebuild -version | head -n 1)" = 'Xcode 27.1'
+          df -h .
+
+      - name: Check out the updated Ghostgram source
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ichmagmaus111/ghostgram
+          ref: 3d21282cdfde03d8f0abf18cb98a35954b87b256
+          path: app
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare Xcode and unsigned device build
+        working-directory: app
+        run: |
+          sudo xcode-select --switch "$DEVELOPER_DIR"
+          xcodebuild -version
+          test "$(xcodebuild -version | head -n 1)" = 'Xcode 27.1'
+          test "$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')" = '13.5'
+          cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def remove_lines(filename, fragments):
+              path = Path(filename)
+              lines = path.read_text().splitlines(keepends=True)
+              for fragment in fragments:
+                  if sum(fragment in line for line in lines) != 1:
+                      raise SystemExit(f'Expected one {fragment!r} in {filename}')
+              path.write_text(''.join(line for line in lines if not any(fragment in line for fragment in fragments)))
+
+          remove_lines('Ghostgram/Features/Sources/GGFeatures.swift', [
+              'import GGCameraMasks', 'GGCameraMasksModule.register()',
+              'import GGVless', 'GGVlessModule.register()',
+          ])
+          remove_lines('Ghostgram/Features/BUILD', [
+              '//Ghostgram/Features/CameraMasks:GGCameraMasks',
+              '//Ghostgram/Features/Vless:GGVless',
+          ])
+          remove_lines('Telegram/BUILD', [
+              '# GHOST: the VLESS core framework', '//Ghostgram/Features/Vless:EmbedXrayCore',
+          ])
+          remove_lines('submodules/TgVoipWebrtc/BUILD', [
+              '# GHOST: frame hook of the camera capturer', '//Ghostgram/Features/CameraMasks:GGCallFrameBridge',
+          ])
+          remove_lines('build-system/GGBuild.sh', [
+              '# Masks and the virtual camera in calls', 'apply_patch submodules/TgVoipWebrtc/tgcalls',
+          ])
+          PY
+          GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh
+          python3 - <<'PY'
+          from pathlib import Path
+
+          rules = Path('build-system/bazel-rules/rules_apple/apple/internal/ios_rules.bzl')
+          source = rules.read_text()
+          old = ('    if platform_prerequisites.platform.is_device:\n'
+                 '        processor_partials.append(\n'
+                 '            partials.provisioning_profile_partial(')
+          new = old.replace('platform.is_device:', 'platform.is_device and "disable_legacy_signing" not in features:')
+          if source.count(old) != 6:
+              raise SystemExit('Unexpected rules_apple profile configuration')
+          rules.write_text(source.replace(old, new))
+
+          make = Path('build-system/Make/Make.py')
+          source = make.read_text()
+          start = source.index('def build(bazel, arguments):')
+          marker = '    bazel_command_line.set_configuration(arguments.configuration)\n'
+          offset = source.index(marker, start) + len(marker)
+          unsigned = ('    bazel_command_line.set_disable_provisioning_profiles()\n'
+                      "    bazel_command_line.common_build_args.append('--features=disable_legacy_signing')\n")
+          make.write_text(source[:offset] + unsigned + source[offset:])
+          PY
+
+      - name: Build Ghostgram-13.5.ipa
+        working-directory: app
+        run: |
+          python3 -u build-system/Make/Make.py build \
+            --configurationPath=build-system/appstore-configuration.json \
+            --xcodeManagedCodesigning \
+            --configuration=release_arm64 \
+            --continueOnError \
+            --buildNumber="$GITHUB_RUN_NUMBER"
+          mkdir -p ../ipa
+          cp bazel-bin/Telegram/Telegram.ipa ../ipa/Ghostgram-13.5.ipa
+          cd ../ipa
+          unzip -tq Ghostgram-13.5.ipa
+          python3 - <<'PYTHON'
+          import plistlib
+          import re
+          from zipfile import ZipFile
+
+          with ZipFile('Ghostgram-13.5.ipa') as archive:
+              names = set(archive.namelist())
+              apps = {name.split('/')[1] for name in names
+                      if re.fullmatch(r'Payload/[^/]+[.]app/Info[.]plist', name)}
+              if len(apps) != 1:
+                  raise SystemExit(f'Expected one application in Payload, found {len(apps)}')
+              app = f'Payload/{apps.pop()}'
+              info = plistlib.loads(archive.read(f'{app}/Info.plist'))
+              executable = info.get('CFBundleExecutable')
+              if not executable or f'{app}/{executable}' not in names:
+                  raise SystemExit('Missing application executable')
+              if f'{app}/embedded.mobileprovision' in names or any(
+                  name.startswith(f'{app}/_CodeSignature/') for name in names
+              ):
+                  raise SystemExit('Application contains a provisioning profile or bundle signature')
+              print(f'Validated {app}')
+          PYTHON
+          shasum -a 256 Ghostgram-13.5.ipa
+
+      - name: Upload the single IPA
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Ghostgram-13.5
+          path: ipa/Ghostgram-13.5.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
