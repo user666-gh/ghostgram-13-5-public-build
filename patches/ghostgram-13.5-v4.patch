@@ -1,0 +1,124 @@
+diff --git a/Telegram/BUILD b/Telegram/BUILD
+index a8a67ae..adc7caf 100644
+--- a/Telegram/BUILD
++++ b/Telegram/BUILD
+@@ -1788,8 +1788,20 @@ plist_fragment(
+     )
+ )
+ 
++plist_fragment(
++    name = "NotificationServiceEntitlements",
++    extension = "entitlements",
++    template = """
++    <key>com.apple.security.application-groups</key>
++    <array>
++        <string>group.{telegram_bundle_id}</string>
++    </array>
++    """.format(telegram_bundle_id = telegram_bundle_id),
++)
++
+ ios_extension(
+     name = "NotificationServiceExtension" + notificationServiceExtensionVersion,
++    entitlements = ":NotificationServiceEntitlements.entitlements",
+     bundle_id = "{telegram_bundle_id}.NotificationService".format(
+         telegram_bundle_id = telegram_bundle_id,
+     ),
+diff --git a/Telegram/NotificationService/Sources/NotificationService.swift b/Telegram/NotificationService/Sources/NotificationService.swift
+index ac23ba9..9a5c526 100644
+--- a/Telegram/NotificationService/Sources/NotificationService.swift
++++ b/Telegram/NotificationService/Sources/NotificationService.swift
+@@ -811,10 +811,14 @@ private final class NotificationServiceHandler {
+         let languagesCategory = "ios"
+ 
+         let appGroupName = "group.\(baseAppBundleId)"
+-        try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))
+-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+-
+-        guard let appGroupUrl = maybeAppGroupUrl else {
++        guard let appGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName) else {
++            NSLog("NotificationService: shared App Group unavailable")
++            return nil
++        }
++        do {
++            try PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))
++        } catch {
++            NSLog("NotificationService: could not configure shared passcode storage")
+             return nil
+         }
+ 
+@@ -1039,7 +1043,7 @@ private final class NotificationServiceHandler {
+                         return
+                     }
+ 
+-                    Logger.shared.log("NotificationService \(episode)", "Decrypted payload: \(payloadJson)")
++                    Logger.shared.log("NotificationService \(episode)", "Decrypted notification payload")
+ 
+                     var peerId: PeerId?
+                     var messageId: MessageId.Id?
+@@ -2722,6 +2726,7 @@ final class NotificationService: UNNotificationServiceExtension {
+         
+         self.initialContent = request.content
+         self.contentHandler = contentHandler
++        let _ = self.content.swap(nil)
+         self.ggRequestIdentifier = request.identifier // GHOST: see ggRequestIdentifier
+ 
+         self.impl = nil
+@@ -2729,7 +2734,7 @@ final class NotificationService: UNNotificationServiceExtension {
+         let content = self.content
+ 
+         self.impl = QueueLocalObject(queue: queue, generate: { [weak self] in
+-            return BoxedNotificationServiceHandler(value: NotificationServiceHandler(
++            let handler = NotificationServiceHandler(
+                 queue: queue,
+                 episode: episode,
+                 updateCurrentContent: { value in
+@@ -2758,7 +2763,18 @@ final class NotificationService: UNNotificationServiceExtension {
+                 },
+                 requestIdentifier: request.identifier,
+                 payload: request.content.userInfo
+-            ))
++            )
++            if handler == nil {
++                DispatchQueue.main.async { [weak self] in
++                    guard let self, self.episode == episode, let contentHandler = self.contentHandler else {
++                        return
++                    }
++                    self.contentHandler = nil
++                    self.impl = nil
++                    contentHandler(request.content)
++                }
++            }
++            return BoxedNotificationServiceHandler(value: handler)
+         })
+     }
+     
+diff --git a/submodules/BuildConfig/Sources/BuildConfig.m b/submodules/BuildConfig/Sources/BuildConfig.m
+index 0038369..ca91c27 100644
+--- a/submodules/BuildConfig/Sources/BuildConfig.m
++++ b/submodules/BuildConfig/Sources/BuildConfig.m
+@@ -133,6 +133,25 @@ API_AVAILABLE(ios(10))
+     if (self != nil) {
+         _apiId = APP_CONFIG_API_ID;
+         _apiHash = @(APP_CONFIG_API_HASH);
++
++        // The IPA owner may add credentials before signing. The notification service and
++        // the application must use the same pair on every connection.
++        NSURL *configRoot = NSBundle.mainBundle.bundleURL;
++        if ([configRoot.pathExtension isEqualToString:@"appex"]) {
++            configRoot = configRoot.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
++        }
++        if ([configRoot.pathExtension isEqualToString:@"app"]) {
++            NSURL *configURL = [configRoot URLByAppendingPathComponent:@"GhostgramTelegramAPI.plist"];
++            NSDictionary *config = [NSDictionary dictionaryWithContentsOfURL:configURL];
++            NSNumber *apiId = config[@"apiId"];
++            NSString *apiHash = config[@"apiHash"];
++            if ([apiId isKindOfClass:NSNumber.class] && apiId.longLongValue > 0 && apiId.longLongValue <= INT32_MAX &&
++                [apiHash isKindOfClass:NSString.class] && apiHash.length == 32 &&
++                [apiHash rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"] invertedSet]].location == NSNotFound) {
++                _apiId = apiId.intValue;
++                _apiHash = apiHash;
++            }
++        }
+         
+         _dataDict = [[NSMutableDictionary alloc] init];
+         

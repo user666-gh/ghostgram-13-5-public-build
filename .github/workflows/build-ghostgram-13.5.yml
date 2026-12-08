@@ -1,7 +1,9 @@
-name: Build updated Ghostgram 13.5
+name: Ghostgram 13.5 Push & Login Fix V4
 
 on:
   workflow_dispatch:
+  push:
+    branches: [push-login-fix-v4]
 
 permissions:
   contents: read
@@ -12,12 +14,19 @@ jobs:
     timeout-minutes: 180
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      APS_ENVIRONMENT: ${{ vars.GHOSTGRAM_APS_ENVIRONMENT || 'production' }}
     steps:
       - name: Verify Xcode and available disk space
         run: |
           xcodebuild -version
           test "$(xcodebuild -version | head -n 1)" = 'Xcode 27.1'
           df -h .
+
+      - name: Check out V4 build scripts
+        uses: actions/checkout@v7.0.1
+        with:
+          path: v4
+          persist-credentials: false
 
       - name: Check out the updated Ghostgram source
         uses: actions/checkout@v7.0.1
@@ -28,6 +37,19 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Set up the pinned Go toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: app/Ghostgram/Features/Vless/Core/go/go.mod
+          cache: false
+
+      - name: Build Xray for iPhone
+        working-directory: app
+        env:
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: bash Ghostgram/Features/Vless/Core/build-core.sh --force
+
       - name: Prepare Xcode and unsigned device build
         working-directory: app
         run: |
@@ -35,6 +57,8 @@ jobs:
           xcodebuild -version
           test "$(xcodebuild -version | head -n 1)" = 'Xcode 27.1'
           test "$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')" = '13.5'
+          git apply --check ../v4/patches/ghostgram-13.5-v4.patch
+          git apply ../v4/patches/ghostgram-13.5-v4.patch
           python3 - <<'PY'
           import json
           from pathlib import Path
@@ -53,14 +77,9 @@ jobs:
 
           remove_lines('Ghostgram/Features/Sources/GGFeatures.swift', [
               'import GGCameraMasks', 'GGCameraMasksModule.register()',
-              'import GGVless', 'GGVlessModule.register()',
           ])
           remove_lines('Ghostgram/Features/BUILD', [
               '//Ghostgram/Features/CameraMasks:GGCameraMasks',
-              '//Ghostgram/Features/Vless:GGVless',
-          ])
-          remove_lines('Telegram/BUILD', [
-              '# GHOST: the VLESS core framework', '//Ghostgram/Features/Vless:EmbedXrayCore',
           ])
           remove_lines('submodules/TgVoipWebrtc/BUILD', [
               '# GHOST: frame hook of the camera capturer', '//Ghostgram/Features/CameraMasks:GGCallFrameBridge',
@@ -93,7 +112,7 @@ jobs:
           make.write_text(source[:offset] + unsigned + source[offset:])
           PY
 
-      - name: Build Ghostgram-13.5.ipa
+      - name: Build Ghostgram 13.5 for iPhone
         working-directory: app
         run: |
           python3 -u build-system/Make/Make.py build \
@@ -102,51 +121,18 @@ jobs:
             --configuration=release_arm64 \
             --continueOnError \
             --buildNumber="$GITHUB_RUN_NUMBER"
-          mkdir -p ../ipa
-          cp bazel-bin/Telegram/Telegram.ipa ../ipa/Ghostgram-13.5.ipa
-          cd ../ipa
-          unzip -tq Ghostgram-13.5.ipa
-          python3 - <<'PYTHON'
-          import plistlib
-          import re
-          from zipfile import ZipFile
 
-          with ZipFile('Ghostgram-13.5.ipa') as archive:
-              names = set(archive.namelist())
-              apps = {name.split('/')[1] for name in names
-                      if re.fullmatch(r'Payload/[^/]+[.]app/Info[.]plist', name)}
-              if len(apps) != 1:
-                  raise SystemExit(f'Expected one application in Payload, found {len(apps)}')
-              app = f'Payload/{apps.pop()}'
-              info = plistlib.loads(archive.read(f'{app}/Info.plist'))
-              if info.get('CFBundleIdentifier') != 'org.ghostgram.app':
-                  raise SystemExit('Unexpected Ghostgram bundle ID')
-              services = []
-              for name in names:
-                  if not name.startswith(f'{app}/PlugIns/') or not name.endswith('.appex/Info.plist'):
-                      continue
-                  extension = plistlib.loads(archive.read(name))
-                  point = extension.get('NSExtension', {}).get('NSExtensionPointIdentifier')
-                  if point == 'com.apple.usernotifications.service':
-                      services.append(extension.get('CFBundleIdentifier'))
-              if services != ['org.ghostgram.app.NotificationService']:
-                  raise SystemExit(f'Unexpected notification service bundle IDs: {services}')
-              executable = info.get('CFBundleExecutable')
-              if not executable or f'{app}/{executable}' not in names:
-                  raise SystemExit('Missing application executable')
-              if f'{app}/embedded.mobileprovision' in names or any(
-                  name.startswith(f'{app}/_CodeSignature/') for name in names
-              ):
-                  raise SystemExit('Application contains a provisioning profile or bundle signature')
-              print(f'Validated {app}')
-          PYTHON
-          shasum -a 256 Ghostgram-13.5.ipa
+      - name: Package and verify the IPA for re-signing
+        run: |
+          python3 v4/scripts/package-v4.py app/bazel-bin/Telegram/Telegram.ipa \
+            ipa/Ghostgram-13.5-Push-Login-Fix-V4.ipa --aps-environment "$APS_ENVIRONMENT"
+          shasum -a 256 ipa/Ghostgram-13.5-Push-Login-Fix-V4.ipa
 
       - name: Upload the single IPA
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: Ghostgram-13.5
-          path: ipa/Ghostgram-13.5.ipa
+          name: Ghostgram-13.5-Push-Login-Fix-V4
+          path: ipa/Ghostgram-13.5-Push-Login-Fix-V4.ipa
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
