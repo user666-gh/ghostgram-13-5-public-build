@@ -1,9 +1,9 @@
-name: Ghostgram 13.5 Push & Login Fix V4
+name: Ghostgram 13.5 V6 Push Fix
 
 on:
   workflow_dispatch:
   push:
-    branches: [push-login-fix-v4]
+    branches: [ghostgram-v6-push-fix]
 
 permissions:
   contents: read
@@ -22,10 +22,10 @@ jobs:
           test "$(xcodebuild -version | head -n 1)" = 'Xcode 27.1'
           df -h .
 
-      - name: Check out V4 build scripts
+      - name: Check out V6 build scripts
         uses: actions/checkout@v7.0.1
         with:
-          path: v4
+          path: v6
           persist-credentials: false
 
       - name: Check out the updated Ghostgram source
@@ -57,8 +57,16 @@ jobs:
           xcodebuild -version
           test "$(xcodebuild -version | head -n 1)" = 'Xcode 27.1'
           test "$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')" = '13.5'
-          git apply --check ../v4/patches/ghostgram-13.5-v4.patch
-          git apply ../v4/patches/ghostgram-13.5-v4.patch
+          git apply --check ../v6/patches/ghostgram-13.5-v4.patch
+          git apply ../v6/patches/ghostgram-13.5-v4.patch
+          git apply --check ../v6/patches/ghostgram-13.5-v6-push.patch
+          git apply ../v6/patches/ghostgram-13.5-v6-push.patch
+          xcrun swiftc -frontend -parse \
+            submodules/TelegramCore/Sources/TelegramEngine/AccountData/RegisterNotificationToken.swift \
+            submodules/TelegramCore/Sources/TelegramEngine/AccountData/TelegramEngineAccountData.swift \
+            submodules/TelegramApi/Sources/DeserializeFunctionResponse.swift \
+            submodules/TelegramUI/Sources/AppDelegate.swift \
+            submodules/TelegramUI/Sources/SharedAccountContext.swift
           python3 - <<'PY'
           import json
           from pathlib import Path
@@ -124,15 +132,15 @@ jobs:
 
       - name: Package and verify the IPA for re-signing
         run: |
-          python3 v4/scripts/package-v4.py app/bazel-bin/Telegram/Telegram.ipa \
-            ipa/Ghostgram-13.5-Push-Login-Fix-V4.ipa --aps-environment "$APS_ENVIRONMENT"
-          shasum -a 256 ipa/Ghostgram-13.5-Push-Login-Fix-V4.ipa
+          python3 v6/scripts/package-v4.py app/bazel-bin/Telegram/Telegram.ipa \
+            ipa/Ghostgram-13.5-V6-build.ipa --aps-environment "$APS_ENVIRONMENT"
+          shasum -a 256 ipa/Ghostgram-13.5-V6-build.ipa
 
       - name: Upload the single IPA
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: Ghostgram-13.5-Push-Login-Fix-V4
-          path: ipa/Ghostgram-13.5-Push-Login-Fix-V4.ipa
+          name: Ghostgram-13.5-V6-build
+          path: ipa/Ghostgram-13.5-V6-build.ipa
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

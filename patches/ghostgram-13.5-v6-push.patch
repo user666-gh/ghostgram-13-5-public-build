@@ -1,0 +1,540 @@
+diff --git a/submodules/TelegramApi/Sources/DeserializeFunctionResponse.swift b/submodules/TelegramApi/Sources/DeserializeFunctionResponse.swift
+index 762e386d..835f4220 100644
+--- a/submodules/TelegramApi/Sources/DeserializeFunctionResponse.swift
++++ b/submodules/TelegramApi/Sources/DeserializeFunctionResponse.swift
+@@ -21,7 +21,14 @@ public final class FunctionDescription {
+         if let stored = self.storedParameters {
+             return stored
+         }
+-        let made = self.makeParameters?() ?? []
++        // Device registration parameters contain credentials and identifiers.
++        let made: [(String, ConstructorParameterDescription)]
++        switch self.name {
++        case "account.registerDevice", "account.unregisterDevice":
++            made = []
++        default:
++            made = self.makeParameters?() ?? []
++        }
+         self.storedParameters = made
+         return made
+     }
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/AccountData/RegisterNotificationToken.swift b/submodules/TelegramCore/Sources/TelegramEngine/AccountData/RegisterNotificationToken.swift
+index 1cf44fa0..731ccc91 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/AccountData/RegisterNotificationToken.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/AccountData/RegisterNotificationToken.swift
+@@ -1,6 +1,7 @@
+ import Foundation
+ import SwiftSignalKit
+ import Postbox
++import MtProtoKit
+ internal import TelegramApi
+ 
+ 
+@@ -9,48 +10,63 @@ public enum NotificationTokenType {
+     case voip
+ }
+ 
+-func _internal_unregisterNotificationToken(account: Account, token: Data, type: NotificationTokenType, otherAccountUserIds: [PeerId.Id]) -> Signal<Never, NoError> {
++public enum NotificationTokenRegistrationResult {
++    case applied
++    case invalidated
++    case floodWait(Int)
++    case failed
++}
++
++private func notificationTokenResult(_ request: Signal<Api.Bool, MTRpcError>) -> Signal<NotificationTokenRegistrationResult, NoError> {
++    return request
++    |> map { result -> NotificationTokenRegistrationResult in
++        switch result {
++        case .boolTrue:
++            return .applied
++        case .boolFalse:
++            return .failed
++        }
++    }
++    |> `catch` { error -> Signal<NotificationTokenRegistrationResult, NoError> in
++        let description = error.errorDescription ?? ""
++        if description == "TOKEN_WAS_INVALIDATED" || description == "TOKEN_INVALID" {
++            return .single(.invalidated)
++        }
++        let prefix = "FLOOD_WAIT_"
++        if description.hasPrefix(prefix), let seconds = Int32(description.dropFirst(prefix.count)), seconds > 0 {
++            return .single(.floodWait(Int(seconds)))
++        }
++        return .single(.failed)
++    }
++}
++
++func _internal_unregisterNotificationToken(account: Account, token: Data, type: NotificationTokenType, otherAccountUserIds: [PeerId.Id]) -> Signal<NotificationTokenRegistrationResult, NoError> {
+     let mappedType: Int32
+     switch type {
+-        case .aps:
+-            mappedType = 1
+-        case .voip:
+-            mappedType = 9
++    case .aps:
++        mappedType = 1
++    case .voip:
++        mappedType = 9
+     }
+-    return account.network.request(Api.functions.account.unregisterDevice(tokenType: mappedType, token: hexString(token), otherUids: otherAccountUserIds.map({ $0._internalGetInt64Value() })))
+-    |> retryRequest
+-    |> ignoreValues
++    let request = Api.functions.account.unregisterDevice(tokenType: mappedType, token: hexString(token), otherUids: otherAccountUserIds.map({ $0._internalGetInt64Value() }))
++    return notificationTokenResult(account.network.request(request, automaticFloodWait: false, failOnServerErrors: true))
+ }
+ 
+-func _internal_registerNotificationToken(account: Account, token: Data, type: NotificationTokenType, sandbox: Bool, otherAccountUserIds: [PeerId.Id], excludeMutedChats: Bool) -> Signal<Bool, NoError> {
++func _internal_registerNotificationToken(account: Account, token: Data, type: NotificationTokenType, sandbox: Bool, otherAccountUserIds: [PeerId.Id], excludeMutedChats: Bool) -> Signal<NotificationTokenRegistrationResult, NoError> {
+     return masterNotificationsKey(account: account, ignoreDisabled: false)
+-    |> mapToSignal { masterKey -> Signal<Bool, NoError> in
++    |> mapToSignal { masterKey -> Signal<NotificationTokenRegistrationResult, NoError> in
+         let mappedType: Int32
+-        var keyData = Data()
++        let keyData: Data
+         switch type {
+-            case let .aps(encrypt):
+-                mappedType = 1
+-                if encrypt {
+-                    keyData = masterKey.data
+-                }
+-            case .voip:
+-                mappedType = 9
+-                keyData = masterKey.data
+-        }
+-        var flags: Int32 = 0
+-        if excludeMutedChats {
+-            flags |= 1 << 0
+-        }
+-        return account.network.request(Api.functions.account.registerDevice(flags: flags, tokenType: mappedType, token: hexString(token), appSandbox: sandbox ? .boolTrue : .boolFalse, secret: Buffer(data: keyData), otherUids: otherAccountUserIds.map({ $0._internalGetInt64Value() })))
+-        |> map { _ -> Bool in
+-            return true
+-        }
+-        |> `catch` { error -> Signal<Bool, NoError> in
+-            if error.errorDescription == "TOKEN_WAS_INVALIDATED" {
+-                return .single(false)
+-            } else {
+-                return .single(true)
+-            }
++        case let .aps(encrypt):
++            mappedType = 1
++            keyData = encrypt ? masterKey.data : Data()
++        case .voip:
++            mappedType = 9
++            keyData = masterKey.data
+         }
++        let flags: Int32 = excludeMutedChats ? 1 : 0
++        let request = Api.functions.account.registerDevice(flags: flags, tokenType: mappedType, token: hexString(token), appSandbox: sandbox ? .boolTrue : .boolFalse, secret: Buffer(data: keyData), otherUids: otherAccountUserIds.map({ $0._internalGetInt64Value() }))
++        return notificationTokenResult(account.network.request(request, automaticFloodWait: false, failOnServerErrors: true))
+     }
+ }
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/AccountData/TelegramEngineAccountData.swift b/submodules/TelegramCore/Sources/TelegramEngine/AccountData/TelegramEngineAccountData.swift
+index 968c665a..29df4616 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/AccountData/TelegramEngineAccountData.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/AccountData/TelegramEngineAccountData.swift
+@@ -122,11 +122,11 @@ public extension TelegramEngine {
+             return _internal_updateNameColorAndEmoji(account: self.account, nameColor: nameColor, profileColor: profileColor, profileBackgroundEmojiId: profileBackgroundEmojiId)
+         }
+ 
+-        public func unregisterNotificationToken(token: Data, type: NotificationTokenType, otherAccountUserIds: [PeerId.Id]) -> Signal<Never, NoError> {
++        public func unregisterNotificationToken(token: Data, type: NotificationTokenType, otherAccountUserIds: [PeerId.Id]) -> Signal<NotificationTokenRegistrationResult, NoError> {
+             return _internal_unregisterNotificationToken(account: self.account, token: token, type: type, otherAccountUserIds: otherAccountUserIds)
+         }
+ 
+-        public func registerNotificationToken(token: Data, type: NotificationTokenType, sandbox: Bool, otherAccountUserIds: [PeerId.Id], excludeMutedChats: Bool) -> Signal<Bool, NoError> {
++        public func registerNotificationToken(token: Data, type: NotificationTokenType, sandbox: Bool, otherAccountUserIds: [PeerId.Id], excludeMutedChats: Bool) -> Signal<NotificationTokenRegistrationResult, NoError> {
+             return _internal_registerNotificationToken(account: self.account, token: token, type: type, sandbox: sandbox, otherAccountUserIds: otherAccountUserIds, excludeMutedChats: excludeMutedChats)
+         }
+ 
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index 61cf4201..077082c9 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -2273,7 +2273,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+     }
+     
+     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+-        Logger.shared.log("App \(self.episodeId)", "register for notifications: didRegisterForRemoteNotificationsWithDeviceToken (deviceToken: \(hexString(deviceToken)))")
++        Logger.shared.log("App \(self.episodeId)", "register for notifications: didRegisterForRemoteNotificationsWithDeviceToken")
+         self.notificationTokenPromise.set(.single(deviceToken))
+     }
+     
+@@ -3375,13 +3375,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         })
+     }
+     
+-    func requestNotificationTokenInvalidation() {
+-        UIApplication.shared.unregisterForRemoteNotifications()
+-        DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 1.0, execute: {
+-            UIApplication.shared.registerForRemoteNotifications()
+-        })
++    func refreshRemoteNotificationToken() {
++        UIApplication.shared.registerForRemoteNotifications()
+     }
+-    
++
+     private func registerForNotifications(context: AccountContextImpl, authorize: Bool = true, completion: @escaping (Bool) -> Void = { _ in }) {
+         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
+         let _ = (context.sharedContext.accountManager.transaction { transaction -> Bool in
+diff --git a/submodules/TelegramUI/Sources/SharedAccountContext.swift b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+index a31f90af..22f5c5f7 100644
+--- a/submodules/TelegramUI/Sources/SharedAccountContext.swift
++++ b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+@@ -183,6 +183,142 @@ private enum AddedAccountsResult {
+ 
+ private var testHasInstance = false
+ 
++private struct PushTokenRegistration: Equatable {
++    let account: AccountContext
++    let token: Data
++    let enabled: Bool
++    let otherUsers: [EnginePeer.Id.Id]
++    let excludeMuted: Bool
++
++    static func == (lhs: PushTokenRegistration, rhs: PushTokenRegistration) -> Bool {
++        return lhs.account.account === rhs.account.account
++            && lhs.token == rhs.token
++            && lhs.enabled == rhs.enabled
++            && lhs.otherUsers == rhs.otherUsers
++            && lhs.excludeMuted == rhs.excludeMuted
++    }
++}
++
++/// One queue per token type. A new snapshot updates the desired state without
++/// disposing an RPC that Telegram may already have processed.
++private final class PushTokenRegistrationQueue {
++    private struct Attempt {
++        let registration: PushTokenRegistration
++        let result: NotificationTokenRegistrationResult
++        let retries: Int
++    }
++
++    private let type: NotificationTokenType
++    private let tokenType: Int
++    private let sandbox: Bool
++    private let refreshToken: (Data) -> Void
++    private let cooldownKey: String
++    private var cooldownUntil: TimeInterval
++    private var scheduled = false
++    private var desired: [PushTokenRegistration] = []
++    private var attempts: [AccountRecordId: Attempt] = [:]
++    private var requestInFlight = false
++    private let request = MetaDisposable()
++
++    init(type: NotificationTokenType, tokenType: Int, refreshToken: @escaping (Data) -> Void = { _ in }) {
++        self.type = type
++        self.tokenType = tokenType
++        self.refreshToken = refreshToken
++        self.cooldownKey = "Ghostgram.pushRegistration.retryAfter.\(tokenType)"
++        self.cooldownUntil = UserDefaults.standard.double(forKey: self.cooldownKey)
++        #if DEBUG
++        self.sandbox = true
++        #else
++        self.sandbox = false
++        #endif
++    }
++
++    deinit {
++        self.request.dispose()
++    }
++
++    func update(_ desired: [PushTokenRegistration], activeIds: Set<AccountRecordId>) {
++        self.desired = desired
++        self.attempts = self.attempts.filter { activeIds.contains($0.key) }
++        self.runNext()
++    }
++
++    func reassertRegistrations() {
++        self.attempts = self.attempts.filter { entry in
++            if entry.value.registration.enabled, case .applied = entry.value.result {
++                return false
++            }
++            return true
++        }
++        self.runNext()
++    }
++
++    private func runNext() {
++        guard !self.requestInFlight, let next = self.desired.first(where: { registration in
++            guard let attempt = self.attempts[registration.account.account.id], attempt.registration == registration else {
++                return true
++            }
++            if case .floodWait = attempt.result {
++                return attempt.retries == 0
++            }
++            return false
++        }) else {
++            return
++        }
++        let remaining = self.cooldownUntil - Date().timeIntervalSince1970
++        if remaining > 0 {
++            if !self.scheduled {
++                self.scheduled = true
++                DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
++                    self?.scheduled = false
++                    self?.runNext()
++                }
++            }
++            return
++        }
++
++        let id = next.account.account.id
++        let retries = self.attempts[id]?.registration == next ? 1 : 0
++        let accountData = next.account.engine.accountData
++        let operation = next.enabled ? "register" : "unregister"
++        Logger.shared.log("PushRegistration", "send \(operation) type=\(self.tokenType) otherAccounts=\(next.otherUsers.count) retry=\(retries)")
++        let signal: Signal<NotificationTokenRegistrationResult, NoError>
++        if next.enabled {
++            signal = accountData.registerNotificationToken(token: next.token, type: self.type, sandbox: self.sandbox, otherAccountUserIds: next.otherUsers, excludeMutedChats: next.excludeMuted)
++        } else {
++            signal = accountData.unregisterNotificationToken(token: next.token, type: self.type, otherAccountUserIds: next.otherUsers)
++        }
++        self.requestInFlight = true
++        self.request.set((signal |> deliverOnMainQueue).start(next: { [weak self] result in
++            guard let self else {
++                return
++            }
++            self.attempts[id] = Attempt(registration: next, result: result, retries: retries)
++            switch result {
++            case let .floodWait(seconds):
++                self.cooldownUntil = Date().timeIntervalSince1970 + Double(seconds)
++                UserDefaults.standard.set(self.cooldownUntil, forKey: self.cooldownKey)
++                Logger.shared.log("PushRegistration", "\(operation) type=\(self.tokenType) floodWait=\(seconds)s")
++            case .invalidated:
++                Logger.shared.log("PushRegistration", "\(operation) type=\(self.tokenType) tokenRejected")
++                if next.enabled, self.desired.contains(next) {
++                    self.refreshToken(next.token)
++                }
++            case .applied:
++                Logger.shared.log("PushRegistration", "\(operation) type=\(self.tokenType) applied")
++            case .failed:
++                Logger.shared.log("PushRegistration", "\(operation) type=\(self.tokenType) failed")
++            }
++        }, completed: { [weak self] in
++            // A signal can complete synchronously. Finish installing its disposable first.
++            DispatchQueue.main.async { [weak self] in
++                self?.requestInFlight = false
++                self?.runNext()
++            }
++        }))
++    }
++}
++
+ public final class SharedAccountContextImpl: SharedAccountContext {
+     public let mainWindow: Window1?
+     public let applicationBindings: TelegramApplicationBindings
+@@ -244,6 +380,15 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+     }
+     
+     private let registeredNotificationTokensDisposable = MetaDisposable()
++    private var observingNotificationTokens = false
++    private var refreshedApsTokens = Set<Data>()
++    private lazy var apsRegistration = PushTokenRegistrationQueue(type: .aps(encrypt: true), tokenType: 1) { [weak self] token in
++        guard let self, self.refreshedApsTokens.insert(token).inserted else {
++            return
++        }
++        self.appDelegate?.refreshRemoteNotificationToken()
++    }
++    private let voipRegistration = PushTokenRegistrationQueue(type: .voip, tokenType: 9)
+     
+     public let mediaManager: MediaManager
+     public let contactDataManager: DeviceContactDataManager?
+@@ -371,7 +516,6 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+     
+     private weak var appDelegate: AppDelegate?
+     
+-    private var invalidatedApsToken: Data?
+     
+     private let energyUsageAutomaticDisposable = MetaDisposable()
+     private var webProxyCarrierHost: WebProxyCarrierWindowHost?
+@@ -1944,138 +2088,70 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+     }
+     
+     public func updateNotificationTokensRegistration() {
+-        let sandbox: Bool
+-        #if DEBUG
+-        sandbox = true
+-        #else
+-        sandbox = false
+-        #endif
+-        
++        guard self.applicationBindings.isMainApp else {
++            return
++        }
++        if self.observingNotificationTokens {
++            self.apsRegistration.reassertRegistrations()
++            self.voipRegistration.reassertRegistrations()
++            return
++        }
++        self.observingNotificationTokens = true
++
+         let settings = self.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.inAppNotificationSettings])
+-        |> map { sharedData -> (allAccounts: Bool, includeMuted: Bool) in
++        |> map { sharedData -> Bool in
+             let settings = sharedData.entries[ApplicationSpecificSharedDataKeys.inAppNotificationSettings]?.get(InAppNotificationSettings.self) ?? InAppNotificationSettings.defaultSettings
+-            return (settings.displayNotificationsFromAllAccounts, false)
++            return settings.displayNotificationsFromAllAccounts
+         }
+-        |> distinctUntilChanged(isEqual: { lhs, rhs in
+-            if lhs.allAccounts != rhs.allAccounts {
+-                return false
+-            }
+-            if lhs.includeMuted != rhs.includeMuted {
+-                return false
+-            }
+-            return true
+-        })
+-        
+-        let updatedApsToken = self.apsNotificationToken |> distinctUntilChanged(isEqual: { $0 == $1 })
++        |> distinctUntilChanged
++        let aps = self.apsNotificationToken |> distinctUntilChanged(isEqual: { $0 == $1 })
++        let voip = self.voipNotificationToken |> distinctUntilChanged(isEqual: { $0 == $1 })
++
+         self.registeredNotificationTokensDisposable.set((combineLatest(
+-            queue: .mainQueue(),
+-            settings,
+-            self.activeAccountContexts,
+-            updatedApsToken
++            queue: .mainQueue(), settings, self.activeAccountContexts, aps, voip
+         )
+-        |> mapToSignal { settings, activeAccountsAndInfo, apsNotificationToken -> Signal<(Bool, Data?), NoError> in
+-            let (primary, activeAccounts, _) = activeAccountsAndInfo
+-            var appliedApsList: [Signal<Bool?, NoError>] = []
+-            var appliedVoipList: [Signal<Never, NoError>] = []
+-            var activeProductionUserIds = activeAccounts.map({ $0.1 }).filter({ !$0.account.testingEnvironment }).map({ $0.account.peerId.id })
+-            var activeTestingUserIds = activeAccounts.map({ $0.1 }).filter({ $0.account.testingEnvironment }).map({ $0.account.peerId.id })
+-            
+-            let allProductionUserIds = activeProductionUserIds
+-            let allTestingUserIds = activeTestingUserIds
+-            
+-            if !settings.allAccounts {
+-                if let primary = primary {
+-                    if !primary.account.testingEnvironment {
+-                        activeProductionUserIds = [primary.account.peerId.id]
+-                        activeTestingUserIds = []
+-                    } else {
+-                        activeProductionUserIds = []
+-                        activeTestingUserIds = [primary.account.peerId.id]
+-                    }
+-                } else {
+-                    activeProductionUserIds = []
+-                    activeTestingUserIds = []
+-                }
+-            }
+-            
+-            for (_, account, _) in activeAccounts {
+-                let appliedAps: Signal<Bool, NoError>
+-                let appliedVoip: Signal<Never, NoError>
+-                
+-                if !activeProductionUserIds.contains(account.account.peerId.id) && !activeTestingUserIds.contains(account.account.peerId.id) {
+-                    if let apsNotificationToken {
+-                        appliedAps = account.engine.accountData.unregisterNotificationToken(token: apsNotificationToken, type: .aps(encrypt: false), otherAccountUserIds: (account.account.testingEnvironment ? allTestingUserIds : allProductionUserIds).filter({ $0 != account.account.peerId.id }))
+-                        |> map { _ -> Bool in
+-                        }
+-                        |> then(.single(true))
+-                    } else {
+-                        appliedAps = .single(true)
+-                    }
+-                    
+-                    appliedVoip = self.voipNotificationToken
+-                    |> distinctUntilChanged(isEqual: { $0 == $1 })
+-                    |> mapToSignal { token -> Signal<Never, NoError> in
+-                        guard let token = token else {
+-                            return .complete()
+-                        }
+-                        return account.engine.accountData.unregisterNotificationToken(token: token, type: .voip, otherAccountUserIds: (account.account.testingEnvironment ? allTestingUserIds : allProductionUserIds).filter({ $0 != account.account.peerId.id }))
+-                    }
+-                } else {
+-                    if let apsNotificationToken {
+-                        appliedAps = account.engine.accountData.registerNotificationToken(token: apsNotificationToken, type: .aps(encrypt: true), sandbox: sandbox, otherAccountUserIds: (account.account.testingEnvironment ? activeTestingUserIds : activeProductionUserIds).filter({ $0 != account.account.peerId.id }), excludeMutedChats: !settings.includeMuted)
+-                    } else {
+-                        appliedAps = .single(true)
+-                    }
+-                    appliedVoip = self.voipNotificationToken
+-                    |> distinctUntilChanged(isEqual: { $0 == $1 })
+-                    |> mapToSignal { token -> Signal<Never, NoError> in
+-                        guard let token = token else {
+-                            return .complete()
+-                        }
+-                        return account.engine.accountData.registerNotificationToken(token: token, type: .voip, sandbox: sandbox, otherAccountUserIds: (account.account.testingEnvironment ? activeTestingUserIds : activeProductionUserIds).filter({ $0 != account.account.peerId.id }), excludeMutedChats: !settings.includeMuted)
+-                        |> ignoreValues
+-                    }
+-                }
+-                
+-                appliedApsList.append(Signal<Bool?, NoError>.single(nil) |> then(appliedAps |> map(Optional.init)))
+-                appliedVoipList.append(appliedVoip)
+-            }
+-            
+-            let allApsSuccess = combineLatest(appliedApsList)
+-            |> map { values -> Bool in
+-                return !values.contains(false)
+-            }
+-            
+-            let allVoipSuccess = combineLatest(appliedVoipList)
+-            
+-            return combineLatest(
+-                allApsSuccess,
+-                Signal<Void, NoError>.single(Void())
+-                |> then(
+-                    allVoipSuccess
+-                    |> map { _ -> Void in
+-                        return Void()
+-                    }
+-                )
+-            )
+-            |> map { allApsSuccess, _ -> (Bool, Data?) in
+-                return (allApsSuccess, apsNotificationToken)
+-            }
++        |> mapToSignal { snapshot in
++            // Account contexts arrive separately while the stores open and the primary account is selected.
++            return .single(snapshot) |> delay(0.25, queue: .mainQueue())
+         }
+-        |> deliverOnMainQueue).start(next: { [weak self] allApsSuccess, apsToken in
+-            guard let self, let appDelegate = self.appDelegate else {
++        |> deliverOnMainQueue).start(next: { [weak self] allAccounts, contexts, apsToken, voipToken in
++            guard let self else {
+                 return
+             }
+-            if !allApsSuccess {
+-                if self.invalidatedApsToken != apsToken {
+-                    self.invalidatedApsToken = apsToken
+-                    
+-                    appDelegate.requestNotificationTokenInvalidation()
++            let accounts = contexts.accounts.map { $0.1 }
++            let activeIds = Set(accounts.map { $0.account.id })
++            let primary = contexts.primary?.account.id
++            if !allAccounts, primary.map({ activeIds.contains($0) }) != true {
++                self.apsRegistration.update([], activeIds: activeIds)
++                self.voipRegistration.update([], activeIds: activeIds)
++                return
++            }
++            func desired(token: Data?) -> [PushTokenRegistration] {
++                guard let token, !token.isEmpty else {
++                    return []
+                 }
++                let enabled = accounts.filter { allAccounts || $0.account.id == primary }
++                func registrations(for selection: [AccountContext], enabled isEnabled: Bool) -> [PushTokenRegistration] {
++                    return selection.map { account in
++                        let others = (isEnabled ? enabled : accounts).compactMap { other -> EnginePeer.Id.Id? in
++                            guard other.account.testingEnvironment == account.account.testingEnvironment,
++                                  other.account.peerId.id != account.account.peerId.id else {
++                                return nil
++                            }
++                            return other.account.peerId.id
++                        }
++                        return PushTokenRegistration(account: account, token: token, enabled: isEnabled,
++                            otherUsers: Set(others).sorted(), excludeMuted: true)
++                    }
++                }
++                let excluded = accounts.filter { !allAccounts && $0.account.id != primary }
++                return registrations(for: excluded, enabled: false) + registrations(for: enabled, enabled: true)
+             }
++            self.apsRegistration.update(desired(token: apsToken), activeIds: activeIds)
++            self.voipRegistration.update(desired(token: voipToken), activeIds: activeIds)
+         }))
+     }
+-    
++
+     public func beginNewAuth(testingEnvironment: Bool) {
+         let _ = self.accountManager.transaction({ transaction -> Void in
+             let _ = transaction.createAuth([.environment(AccountEnvironmentAttribute(environment: testingEnvironment ? .test : .production))])
