@@ -177,7 +177,7 @@ index 61cf4201..077082c9 100644
          let presentationData = context.sharedContext.currentPresentationData.with { $0 }
          let _ = (context.sharedContext.accountManager.transaction { transaction -> Bool in
 diff --git a/submodules/TelegramUI/Sources/SharedAccountContext.swift b/submodules/TelegramUI/Sources/SharedAccountContext.swift
-index a31f90af..22f5c5f7 100644
+index a31f90af..e242e418 100644
 --- a/submodules/TelegramUI/Sources/SharedAccountContext.swift
 +++ b/submodules/TelegramUI/Sources/SharedAccountContext.swift
 @@ -183,6 +183,142 @@ private enum AddedAccountsResult {
@@ -323,10 +323,12 @@ index a31f90af..22f5c5f7 100644
  public final class SharedAccountContextImpl: SharedAccountContext {
      public let mainWindow: Window1?
      public let applicationBindings: TelegramApplicationBindings
-@@ -244,6 +380,15 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+@@ -243,7 +379,16 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+         return self.activeUnauthorizedAccountPromise.get()
      }
      
-     private let registeredNotificationTokensDisposable = MetaDisposable()
+-    private let registeredNotificationTokensDisposable = MetaDisposable()
++    private let registeredNotificationTokensDisposable = DisposableSet()
 +    private var observingNotificationTokens = false
 +    private var refreshedApsTokens = Set<Data>()
 +    private lazy var apsRegistration = PushTokenRegistrationQueue(type: .aps(encrypt: true), tokenType: 1) { [weak self] token in
@@ -347,7 +349,7 @@ index a31f90af..22f5c5f7 100644
      
      private let energyUsageAutomaticDisposable = MetaDisposable()
      private var webProxyCarrierHost: WebProxyCarrierWindowHost?
-@@ -1944,138 +2088,70 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+@@ -1944,138 +2088,60 @@ public final class SharedAccountContextImpl: SharedAccountContext {
      }
      
      public func updateNotificationTokensRegistration() {
@@ -386,17 +388,12 @@ index a31f90af..22f5c5f7 100644
 -        })
 -        
 -        let updatedApsToken = self.apsNotificationToken |> distinctUntilChanged(isEqual: { $0 == $1 })
-+        |> distinctUntilChanged
-+        let aps = self.apsNotificationToken |> distinctUntilChanged(isEqual: { $0 == $1 })
-+        let voip = self.voipNotificationToken |> distinctUntilChanged(isEqual: { $0 == $1 })
-+
-         self.registeredNotificationTokensDisposable.set((combineLatest(
+-        self.registeredNotificationTokensDisposable.set((combineLatest(
 -            queue: .mainQueue(),
 -            settings,
 -            self.activeAccountContexts,
 -            updatedApsToken
-+            queue: .mainQueue(), settings, self.activeAccountContexts, aps, voip
-         )
+-        )
 -        |> mapToSignal { settings, activeAccountsAndInfo, apsNotificationToken -> Signal<(Bool, Data?), NoError> in
 -            let (primary, activeAccounts, _) = activeAccountsAndInfo
 -            var appliedApsList: [Signal<Bool?, NoError>] = []
@@ -419,7 +416,24 @@ index a31f90af..22f5c5f7 100644
 -                } else {
 -                    activeProductionUserIds = []
 -                    activeTestingUserIds = []
--                }
++        |> distinctUntilChanged
++        let sources = [(self.apsNotificationToken, self.apsRegistration), (self.voipNotificationToken, self.voipRegistration)]
++        for (tokens, registrationQueue) in sources {
++            self.registeredNotificationTokensDisposable.add((combineLatest(
++                queue: .mainQueue(), settings, self.activeAccountContexts, tokens |> distinctUntilChanged
++            )
++            |> mapToSignal { snapshot in
++                // Account contexts arrive separately while the stores open and the primary account is selected.
++                return .single(snapshot) |> delay(0.25, queue: .mainQueue())
++            }
++            |> deliverOnMainQueue).start(next: { allAccounts, contexts, token in
++                let accounts = contexts.accounts.map { $0.1 }
++                let activeIds = Set(accounts.map { $0.account.id })
++                let primary = contexts.primary?.account.id
++                guard let token, !token.isEmpty, allAccounts || primary.map({ activeIds.contains($0) }) == true else {
++                    registrationQueue.update([], activeIds: activeIds)
++                    return
+                 }
 -            }
 -            
 -            for (_, account, _) in activeAccounts {
@@ -455,11 +469,22 @@ index a31f90af..22f5c5f7 100644
 -                    |> mapToSignal { token -> Signal<Never, NoError> in
 -                        guard let token = token else {
 -                            return .complete()
--                        }
++                let enabled = accounts.filter { allAccounts || $0.account.id == primary }
++                func registrations(for selection: [AccountContext], enabled isEnabled: Bool) -> [PushTokenRegistration] {
++                    return selection.map { account in
++                        let others = (isEnabled ? enabled : accounts).compactMap { other -> EnginePeer.Id.Id? in
++                            guard other.account.testingEnvironment == account.account.testingEnvironment,
++                                  other.account.peerId.id != account.account.peerId.id else {
++                                return nil
++                            }
++                            return other.account.peerId.id
+                         }
 -                        return account.engine.accountData.registerNotificationToken(token: token, type: .voip, sandbox: sandbox, otherAccountUserIds: (account.account.testingEnvironment ? activeTestingUserIds : activeProductionUserIds).filter({ $0 != account.account.peerId.id }), excludeMutedChats: !settings.includeMuted)
 -                        |> ignoreValues
--                    }
--                }
++                        return PushTokenRegistration(account: account, token: token, enabled: isEnabled,
++                            otherUsers: Set(others).sorted(), excludeMuted: true)
+                     }
+                 }
 -                
 -                appliedApsList.append(Signal<Bool?, NoError>.single(nil) |> then(appliedAps |> map(Optional.init)))
 -                appliedVoipList.append(appliedVoip)
@@ -485,53 +510,23 @@ index a31f90af..22f5c5f7 100644
 -            |> map { allApsSuccess, _ -> (Bool, Data?) in
 -                return (allApsSuccess, apsNotificationToken)
 -            }
-+        |> mapToSignal { snapshot in
-+            // Account contexts arrive separately while the stores open and the primary account is selected.
-+            return .single(snapshot) |> delay(0.25, queue: .mainQueue())
++                let excluded = accounts.filter { !allAccounts && $0.account.id != primary }
++                let desired = registrations(for: excluded, enabled: false) + registrations(for: enabled, enabled: true)
++                registrationQueue.update(desired, activeIds: activeIds)
++            }))
          }
 -        |> deliverOnMainQueue).start(next: { [weak self] allApsSuccess, apsToken in
 -            guard let self, let appDelegate = self.appDelegate else {
-+        |> deliverOnMainQueue).start(next: { [weak self] allAccounts, contexts, apsToken, voipToken in
-+            guard let self else {
-                 return
-             }
+-                return
+-            }
 -            if !allApsSuccess {
 -                if self.invalidatedApsToken != apsToken {
 -                    self.invalidatedApsToken = apsToken
 -                    
 -                    appDelegate.requestNotificationTokenInvalidation()
-+            let accounts = contexts.accounts.map { $0.1 }
-+            let activeIds = Set(accounts.map { $0.account.id })
-+            let primary = contexts.primary?.account.id
-+            if !allAccounts, primary.map({ activeIds.contains($0) }) != true {
-+                self.apsRegistration.update([], activeIds: activeIds)
-+                self.voipRegistration.update([], activeIds: activeIds)
-+                return
-+            }
-+            func desired(token: Data?) -> [PushTokenRegistration] {
-+                guard let token, !token.isEmpty else {
-+                    return []
-                 }
-+                let enabled = accounts.filter { allAccounts || $0.account.id == primary }
-+                func registrations(for selection: [AccountContext], enabled isEnabled: Bool) -> [PushTokenRegistration] {
-+                    return selection.map { account in
-+                        let others = (isEnabled ? enabled : accounts).compactMap { other -> EnginePeer.Id.Id? in
-+                            guard other.account.testingEnvironment == account.account.testingEnvironment,
-+                                  other.account.peerId.id != account.account.peerId.id else {
-+                                return nil
-+                            }
-+                            return other.account.peerId.id
-+                        }
-+                        return PushTokenRegistration(account: account, token: token, enabled: isEnabled,
-+                            otherUsers: Set(others).sorted(), excludeMuted: true)
-+                    }
-+                }
-+                let excluded = accounts.filter { !allAccounts && $0.account.id != primary }
-+                return registrations(for: excluded, enabled: false) + registrations(for: enabled, enabled: true)
-             }
-+            self.apsRegistration.update(desired(token: apsToken), activeIds: activeIds)
-+            self.voipRegistration.update(desired(token: voipToken), activeIds: activeIds)
-         }))
+-                }
+-            }
+-        }))
      }
 -    
 +
